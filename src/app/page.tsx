@@ -1,69 +1,293 @@
-import Image from "next/image";
+'use client';
+
+import React, { useState, useEffect, useCallback } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { auth } from '@/lib/firebase';
+import { 
+  PitchDraft, 
+  GeneratedPitchData, 
+  UserProfile, 
+  InvestorReadinessAnalysis, 
+  SpeechScript 
+} from '@/types/pitch';
+import { saveDraftToFirestore, getUserDrafts, deleteDraft } from '@/lib/firestoreService';
+import Navbar from '@/components/Navbar';
+import IdeaInputForm from '@/components/IdeaInputForm';
+import PitchEditor from '@/components/PitchEditor';
+import DraftsDrawer from '@/components/DraftsDrawer';
+import AuthModal from '@/components/AuthModal';
+import ExportModal from '@/components/ExportModal';
 
 export default function Home() {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [rawIdea, setRawIdea] = useState<string>('');
+  const [activePitchData, setActivePitchData] = useState<GeneratedPitchData | null>(null);
+  const [activeDraftId, setActiveDraftId] = useState<string | undefined>(undefined);
+  const [drafts, setDrafts] = useState<PitchDraft[]>([]);
+  
+  // UI states
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
+  const [isDraftsOpen, setIsDraftsOpen] = useState(false);
+  const [isAuthOpen, setIsAuthOpen] = useState(false);
+  const [isExportOpen, setIsExportOpen] = useState(false);
+
+  // AI Feature states
+  const [analysis, setAnalysis] = useState<InvestorReadinessAnalysis | null>(null);
+  const [isEvaluating, setIsEvaluating] = useState(false);
+  const [speechScript, setSpeechScript] = useState<SpeechScript | null>(null);
+  const [isGeneratingScript, setIsGeneratingScript] = useState(false);
+
+  // Listen to Auth State
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (fbUser) {
+        const uProfile: UserProfile = {
+          uid: fbUser.uid,
+          email: fbUser.email,
+          displayName: fbUser.displayName,
+          photoURL: fbUser.photoURL,
+          isAnonymous: fbUser.isAnonymous
+        };
+        setUser(uProfile);
+        loadDrafts(fbUser.uid);
+      } else {
+        // Fallback to guest mode
+        const guestUser: UserProfile = {
+          uid: 'guest_user',
+          email: null,
+          displayName: 'Guest Founder',
+          photoURL: null,
+          isAnonymous: true
+        };
+        setUser(guestUser);
+        loadDrafts('guest_user');
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  const loadDrafts = async (userId: string) => {
+    try {
+      const userDrafts = await getUserDrafts(userId);
+      setDrafts(userDrafts);
+    } catch (e) {
+      console.warn('Failed to load drafts:', e);
+    }
+  };
+
+  // Generate Pitch from Raw Idea
+  const handleGeneratePitch = async (idea: string) => {
+    setIsGenerating(true);
+    setRawIdea(idea);
+    setAnalysis(null);
+    setSpeechScript(null);
+    try {
+      const res = await fetch('/api/generate-pitch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rawIdea: idea })
+      });
+      const data = await res.json();
+      if (data.success && data.pitchData) {
+        setActivePitchData(data.pitchData);
+        // Save new draft
+        if (user) {
+          setSaveStatus('saving');
+          const saved = await saveDraftToFirestore(user.uid, data.pitchData, idea);
+          setActiveDraftId(saved.id);
+          setSaveStatus('saved');
+          loadDrafts(user.uid);
+        }
+      }
+    } catch (err) {
+      console.error('Error generating pitch:', err);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  // Update pitch data & auto-save
+  const handleUpdatePitchData = useCallback(async (newData: GeneratedPitchData) => {
+    setActivePitchData(newData);
+    setSaveStatus('saving');
+    if (user && rawIdea) {
+      try {
+        const saved = await saveDraftToFirestore(user.uid, newData, rawIdea, activeDraftId);
+        setActiveDraftId(saved.id);
+        setSaveStatus('saved');
+        loadDrafts(user.uid);
+      } catch (e) {
+        console.warn('Save draft failed:', e);
+      }
+    }
+  }, [user, rawIdea, activeDraftId]);
+
+  // Refine single section
+  const handleRefineSection = async (sectionKey: string, currentContent: string, instruction: string) => {
+    try {
+      const res = await fetch('/api/refine-section', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sectionKey, currentContent, instruction })
+      });
+      const data = await res.json();
+      return data.updated;
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
+  };
+
+  // Evaluate Pitch Doctor
+  const handleEvaluatePitch = async () => {
+    if (!activePitchData) return;
+    setIsEvaluating(true);
+    try {
+      const res = await fetch('/api/evaluate-pitch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pitchData: activePitchData })
+      });
+      const data = await res.json();
+      if (data.success && data.evaluation) {
+        setAnalysis(data.evaluation);
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsEvaluating(false);
+    }
+  };
+
+  // Generate Speech Script
+  const handleGenerateScript = async () => {
+    if (!activePitchData) return;
+    setIsGeneratingScript(true);
+    try {
+      const res = await fetch('/api/generate-script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pitchData: activePitchData })
+      });
+      const data = await res.json();
+      if (data.success && data.script) {
+        setSpeechScript(data.script);
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsGeneratingScript(false);
+    }
+  };
+
+  const handleSelectDraft = (draft: PitchDraft) => {
+    setRawIdea(draft.rawIdea);
+    setActivePitchData(draft.pitchData);
+    setActiveDraftId(draft.id);
+    setAnalysis(draft.pitchData.scoreAnalysis || null);
+    setSpeechScript(draft.pitchData.speechScript || null);
+  };
+
+  const handleDeleteDraft = async (draftId: string) => {
+    if (user) {
+      await deleteDraft(user.uid, draftId);
+      loadDrafts(user.uid);
+      if (activeDraftId === draftId) {
+        setActivePitchData(null);
+        setActiveDraftId(undefined);
+      }
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await signOut(auth);
+    } catch (e) {
+      console.warn(e);
+    }
+    setUser({
+      uid: 'guest_user',
+      email: null,
+      displayName: 'Guest Founder',
+      photoURL: null,
+      isAnonymous: true
+    });
+    loadDrafts('guest_user');
+  };
+
+  const handleNewPitch = () => {
+    setActivePitchData(null);
+    setActiveDraftId(undefined);
+    setRawIdea('');
+    setAnalysis(null);
+    setSpeechScript(null);
+  };
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
+    <main className="min-h-screen bg-slate-950 text-slate-100 selection:bg-indigo-500 selection:text-white font-sans">
+      
+      {/* Top Navbar */}
+      <Navbar
+        user={user}
+        draftsCount={drafts.length}
+        onOpenDrafts={() => setIsDraftsOpen(true)}
+        onOpenAuth={() => setIsAuthOpen(true)}
+        onSignOut={handleSignOut}
+        onNewPitch={handleNewPitch}
+      />
+
+      {/* Main Container */}
+      {!activePitchData ? (
+        <IdeaInputForm
+          onGenerate={handleGeneratePitch}
+          isLoading={isGenerating}
         />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
-    </div>
+      ) : (
+        <PitchEditor
+          pitchData={activePitchData}
+          rawIdea={rawIdea}
+          onUpdatePitchData={handleUpdatePitchData}
+          onOpenExportModal={() => setIsExportOpen(true)}
+          saveStatus={saveStatus}
+          analysis={analysis}
+          onEvaluatePitch={handleEvaluatePitch}
+          isEvaluating={isEvaluating}
+          script={speechScript}
+          onGenerateScript={handleGenerateScript}
+          isGeneratingScript={isGeneratingScript}
+          onRefineSection={handleRefineSection}
+        />
+      )}
+
+      {/* Auxiliary Modals & Drawers */}
+      <DraftsDrawer
+        isOpen={isDraftsOpen}
+        onClose={() => setIsDraftsOpen(false)}
+        drafts={drafts}
+        onSelectDraft={handleSelectDraft}
+        onDeleteDraft={handleDeleteDraft}
+        onNewPitch={handleNewPitch}
+      />
+
+      <AuthModal
+        isOpen={isAuthOpen}
+        onClose={() => setIsAuthOpen(false)}
+        onSuccess={(loggedUser) => {
+          setUser(loggedUser);
+          loadDrafts(loggedUser.uid);
+        }}
+      />
+
+      {activePitchData && (
+        <ExportModal
+          isOpen={isExportOpen}
+          onClose={() => setIsExportOpen(false)}
+          pitchData={activePitchData}
+        />
+      )}
+
+    </main>
   );
 }
